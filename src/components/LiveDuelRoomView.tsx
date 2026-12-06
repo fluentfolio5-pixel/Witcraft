@@ -17,6 +17,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { wsUrl } from '../utils/api.ts';
 import {
   ChallengePack,
   LiveDuelRoom,
@@ -73,15 +74,17 @@ export function LiveDuelRoomView({
   const wsRef = useRef<WebSocket | null>(null);
 
   useEffect(() => {
+    if (!sessionToken) return;
     let active = true;
     let reconnectTimer: number | undefined;
 
     const connect = () => {
       if (!active) return;
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const tokenParam = sessionToken ? `&token=${encodeURIComponent(sessionToken)}` : '';
-      const wsUrl = `${protocol}//${window.location.host}/ws/duels?room=${encodeURIComponent(roomCode)}&playerId=${encodeURIComponent(currentPlayer.id)}&spectate=${initialSpectate ? '1' : '0'}${tokenParam}`;
-      const ws = new WebSocket(wsUrl);
+      const tokenParam = `&token=${encodeURIComponent(sessionToken)}`;
+      const socketUrl = wsUrl(
+        `/ws/duels?room=${encodeURIComponent(roomCode)}&playerId=${encodeURIComponent(currentPlayer.id)}&spectate=${initialSpectate ? '1' : '0'}${tokenParam}`,
+      );
+      const ws = new WebSocket(socketUrl);
       wsRef.current = ws;
 
       ws.onmessage = (event) => {
@@ -132,7 +135,7 @@ export function LiveDuelRoomView({
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       wsRef.current?.close();
     };
-  }, [currentPlayer.id, initialSpectate, onSyncProfile, roomCode]);
+  }, [currentPlayer.id, initialSpectate, onSyncProfile, roomCode, sessionToken]);
 
   // Prune reactions older than 5.5s
   useEffect(() => {
@@ -180,7 +183,7 @@ export function LiveDuelRoomView({
   const currentQuestion = pack.questions[questionIndex];
 
   const handleSelectOption = useCallback((idx: number) => {
-    if (!room || room.status !== 'active' || revealed || !currentQuestion) return;
+    if (!room || room.status !== 'active' || revealed || !currentQuestion || selfParticipant?.finished) return;
     setSelectedOption(idx);
     setRevealed(true);
 
@@ -207,15 +210,19 @@ export function LiveDuelRoomView({
       correctCount: nextCorrect,
       resultsGrid: nextGrid,
       finished: isLast,
+      answer: {
+        questionId: currentQuestion.id,
+        chosenIndex: idx,
+      },
     });
 
     if (isLast) {
       soundEngine.playVictory();
     }
-  }, [currentQuestion, localCorrect, localGrid, localScore, pack.questions.length, questionIndex, revealed, room, sendWs]);
+  }, [currentQuestion, localCorrect, localGrid, localScore, pack.questions.length, questionIndex, revealed, room, selfParticipant?.finished, sendWs]);
 
-  const handleSubmitTactile = useCallback((isCorrect: boolean) => {
-    if (!room || room.status !== 'active' || revealed || !currentQuestion) return;
+  const handleSubmitTactile = useCallback((isCorrect: boolean, chosenLabel = '') => {
+    if (!room || room.status !== 'active' || revealed || !currentQuestion || selfParticipant?.finished) return;
     setSelectedOption(isCorrect ? currentQuestion.correctIndex : -1);
     setRevealed(true);
 
@@ -241,12 +248,16 @@ export function LiveDuelRoomView({
       correctCount: nextCorrect,
       resultsGrid: nextGrid,
       finished: isLast,
+      answer: {
+        questionId: currentQuestion.id,
+        chosenLabel,
+      },
     });
 
     if (isLast) {
       soundEngine.playVictory();
     }
-  }, [currentQuestion, localCorrect, localGrid, localScore, pack.questions.length, questionIndex, revealed, room, sendWs]);
+  }, [currentQuestion, localCorrect, localGrid, localScore, pack.questions.length, questionIndex, revealed, room, selfParticipant?.finished, sendWs]);
 
   // Per-question host countdown timer when timerLimit > 0
   useEffect(() => {
@@ -711,7 +722,7 @@ export function LiveDuelRoomView({
               key={currentQuestion.id}
               question={currentQuestion}
               revealed={revealed}
-              onSubmitAnswer={(isCorrect) => handleSubmitTactile(isCorrect)}
+              onSubmitAnswer={(isCorrect, chosenLabel) => handleSubmitTactile(isCorrect, chosenLabel)}
             />
           ) : (
             <div

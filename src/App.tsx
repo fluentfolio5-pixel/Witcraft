@@ -34,6 +34,7 @@ import { PWAInstallButton } from './components/PWAInstallButton.tsx';
 import { QuizRunner } from './components/QuizRunner.tsx';
 import { ShareResultModal } from './components/ShareResultModal.tsx';
 import { SquadsView } from './components/SquadsView.tsx';
+import { WitCraftLogo } from './components/WitCraftLogo.tsx';
 import {
   buildAdaptiveDrillPack,
   DAILY_ARCHIVE_RIDDLES,
@@ -66,6 +67,7 @@ import {
   VisualMatrixData,
   WeeklyTournament,
 } from './types.ts';
+import { apiUrl } from './utils/api.ts';
 import { ShareCardPayload } from './utils/shareCard.ts';
 import { soundEngine } from './utils/sound.ts';
 import {
@@ -241,7 +243,7 @@ export default function App() {
   const fetchBootstrap = useCallback(async () => {
     try {
       setErrorMsg(null);
-      const res = await fetch(`/api/bootstrap?playerId=${encodeURIComponent(playerId)}`, {
+      const res = await fetch(apiUrl(`/api/bootstrap?playerId=${encodeURIComponent(playerId)}`), {
         headers: authHeaders(false),
       });
       if (!res.ok) throw new Error('Unable to load WitCraft data.');
@@ -269,37 +271,43 @@ export default function App() {
     } finally {
       setLoading(false);
     }
-  }, [applyBootstrapPayload, playerId]);
+  }, [applyBootstrapPayload, authHeaders, playerId]);
 
   useEffect(() => {
     fetchBootstrap();
   }, [fetchBootstrap]);
 
-  // Flush queued offline attempts when online + check Streak-Saver local notifications
+  // Flush queued offline attempts when online with a valid session + check Streak-Saver local notifications
   useEffect(() => {
     const flushOfflineQueue = async () => {
-      if (!navigator.onLine) return;
+      if (!navigator.onLine || !sessionTokenRef.current) return;
       try {
         const raw = localStorage.getItem(OFFLINE_ATTEMPTS_KEY);
         const queued = raw ? (JSON.parse(raw) as Record<string, unknown>[]) : [];
         if (queued.length === 0) return;
 
         const remaining: Record<string, unknown>[] = [];
+        let syncedCount = 0;
         for (const payload of queued) {
           try {
-            const res = await fetch('/api/attempts', {
+            const nextPayload = { ...payload, playerId };
+            const res = await fetch(apiUrl('/api/attempts'), {
               method: 'POST',
               headers: authHeaders(true),
-              body: JSON.stringify(payload),
+              body: JSON.stringify(nextPayload),
             });
-            if (!res.ok) remaining.push(payload);
+            if (res.ok) {
+              syncedCount += 1;
+            } else if (res.status >= 500 || res.status === 429) {
+              remaining.push(payload);
+            }
           } catch {
             remaining.push(payload);
           }
         }
         localStorage.setItem(OFFLINE_ATTEMPTS_KEY, JSON.stringify(remaining));
         setQueuedOfflineAttempts(remaining);
-        if (remaining.length < queued.length) {
+        if (syncedCount > 0) {
           fetchBootstrap();
         }
       } catch {
@@ -307,10 +315,18 @@ export default function App() {
       }
     };
 
+    const handleOnline = () => {
+      if (!sessionTokenRef.current) {
+        fetchBootstrap();
+      } else {
+        flushOfflineQueue();
+      }
+    };
+
     flushOfflineQueue();
-    window.addEventListener('online', flushOfflineQueue);
-    return () => window.removeEventListener('online', flushOfflineQueue);
-  }, [fetchBootstrap]);
+    window.addEventListener('online', handleOnline);
+    return () => window.removeEventListener('online', handleOnline);
+  }, [authHeaders, fetchBootstrap, playerId, sessionToken]);
 
   useEffect(() => {
     const checkStreakAlerts = () => {
@@ -375,7 +391,7 @@ export default function App() {
 
     if (refParam && currentPlayer && !currentPlayer.referredByHandle) {
       if (refParam.toLowerCase() !== currentPlayer.handle.toLowerCase()) {
-        fetch('/api/referrals/claim', {
+        fetch(apiUrl('/api/referrals/claim'), {
           method: 'POST',
           headers: authHeaders(true),
           body: JSON.stringify({ playerId: currentPlayer.id, referrerHandle: refParam }),
@@ -395,7 +411,7 @@ export default function App() {
       const colonIdx = syncParam.indexOf(':');
       const syncHandle = syncParam.slice(0, colonIdx);
       const syncToken = syncParam.slice(colonIdx + 1);
-      fetch('/api/auth/sync-token', {
+      fetch(apiUrl('/api/auth/sync-token'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ handle: syncHandle, token: syncToken }),
@@ -422,7 +438,7 @@ export default function App() {
     }
 
     if (squadCode && currentPlayer) {
-      fetch('/api/squads/join', {
+      fetch(apiUrl('/api/squads/join'), {
         method: 'POST',
         headers: authHeaders(true),
         body: JSON.stringify({ playerId: currentPlayer.id, code: squadCode }),
@@ -440,7 +456,7 @@ export default function App() {
     }
 
     if (liveCode) {
-      fetch(`/api/live-duels/${encodeURIComponent(liveCode)}`)
+      fetch(apiUrl(`/api/live-duels/${encodeURIComponent(liveCode)}`))
         .then((r) => (r.ok ? r.json() : null))
         .then((data: { room?: LiveDuelRoom } | null) => {
           if (data?.room) {
@@ -455,7 +471,7 @@ export default function App() {
     }
 
     if (duelCode) {
-      fetch(`/api/challenges/${encodeURIComponent(duelCode)}`)
+      fetch(apiUrl(`/api/challenges/${encodeURIComponent(duelCode)}`))
         .then((r) => (r.ok ? r.json() : null))
         .then((data: { duel?: FriendDuel } | null) => {
           if (data?.duel) {
@@ -501,7 +517,7 @@ export default function App() {
       ...result,
     };
     try {
-      const res = await fetch('/api/attempts', {
+      const res = await fetch(apiUrl('/api/attempts'), {
         method: 'POST',
         headers: authHeaders(true),
         body: JSON.stringify(payload),
@@ -556,7 +572,7 @@ export default function App() {
     note?: string;
     answers?: SubmittedAnswerRecord[];
   }): Promise<FriendDuel | null> => {
-    const res = await fetch('/api/challenges', {
+    const res = await fetch(apiUrl('/api/challenges'), {
       method: 'POST',
       headers: authHeaders(true),
       body: JSON.stringify({
@@ -582,7 +598,7 @@ export default function App() {
       answers?: SubmittedAnswerRecord[];
     },
   ): Promise<FriendDuel | null> => {
-    const res = await fetch(`/api/challenges/${encodeURIComponent(code)}/accept`, {
+    const res = await fetch(apiUrl(`/api/challenges/${encodeURIComponent(code)}/accept`), {
       method: 'POST',
       headers: authHeaders(true),
       body: JSON.stringify({
@@ -606,7 +622,7 @@ export default function App() {
     favoriteDiscipline: Discipline;
   }): Promise<{ error?: string }> => {
     try {
-      const res = await fetch('/api/profile', {
+      const res = await fetch(apiUrl('/api/profile'), {
         method: 'POST',
         headers: authHeaders(true),
         body: JSON.stringify({
@@ -628,7 +644,7 @@ export default function App() {
 
   const handleEquipTitle = async (title: string | null): Promise<{ error?: string }> => {
     try {
-      const res = await fetch('/api/profile/equip-title', {
+      const res = await fetch(apiUrl('/api/profile/equip-title'), {
         method: 'POST',
         headers: authHeaders(true),
         body: JSON.stringify({ playerId, title }),
@@ -649,7 +665,7 @@ export default function App() {
   };
 
   const handleToggleFriend = async (targetId: string) => {
-    const res = await fetch('/api/friends/toggle', {
+    const res = await fetch(apiUrl('/api/friends/toggle'), {
       method: 'POST',
       headers: authHeaders(true),
       body: JSON.stringify({ playerId, targetId }),
@@ -661,7 +677,7 @@ export default function App() {
   };
 
   const handleToggleBookmark = async (questionId: string) => {
-    const res = await fetch('/api/bookmarks/toggle', {
+    const res = await fetch(apiUrl('/api/bookmarks/toggle'), {
       method: 'POST',
       headers: authHeaders(true),
       body: JSON.stringify({ playerId, questionId }),
@@ -693,7 +709,7 @@ export default function App() {
     }[];
   }): Promise<{ pack?: ChallengePack; error?: string }> => {
     try {
-      const res = await fetch('/api/packs', {
+      const res = await fetch(apiUrl('/api/packs'), {
         method: 'POST',
         headers: authHeaders(true),
         body: JSON.stringify({
@@ -716,7 +732,7 @@ export default function App() {
 
   const handleUpvotePack = async (packId: string) => {
     soundEngine.playTick();
-    const res = await fetch(`/api/packs/${encodeURIComponent(packId)}/upvote`, {
+    const res = await fetch(apiUrl(`/api/packs/${encodeURIComponent(packId)}/upvote`), {
       method: 'POST',
       headers: authHeaders(true),
       body: JSON.stringify({ playerId }),
@@ -731,7 +747,7 @@ export default function App() {
     if (commentSubmitting || commentText.trim().length < 2) return;
     setCommentSubmitting(true);
     try {
-      const res = await fetch(`/api/packs/${encodeURIComponent(packId)}/comments`, {
+      const res = await fetch(apiUrl(`/api/packs/${encodeURIComponent(packId)}/comments`), {
         method: 'POST',
         headers: authHeaders(true),
         body: JSON.stringify({ playerId, text: commentText.trim() }),
@@ -750,7 +766,7 @@ export default function App() {
     if (deletingPackId) return;
     setDeletingPackId(packId);
     try {
-      const res = await fetch(`/api/packs/${encodeURIComponent(packId)}`, {
+      const res = await fetch(apiUrl(`/api/packs/${encodeURIComponent(packId)}`), {
         method: 'DELETE',
         headers: authHeaders(true),
         body: JSON.stringify({ playerId }),
@@ -769,7 +785,7 @@ export default function App() {
 
   const handleUseShield = async (): Promise<{ error?: string }> => {
     try {
-      const res = await fetch('/api/streak/use-shield', {
+      const res = await fetch(apiUrl('/api/streak/use-shield'), {
         method: 'POST',
         headers: authHeaders(true),
         body: JSON.stringify({ playerId }),
@@ -796,7 +812,7 @@ export default function App() {
     difficulty: Difficulty;
   }): Promise<{ pack?: ChallengePack; error?: string }> => {
     try {
-      const res = await fetch('/api/ai/generate-pack', {
+      const res = await fetch(apiUrl('/api/ai/generate-pack'), {
         method: 'POST',
         headers: authHeaders(true),
         body: JSON.stringify({ playerId, ...input }),
@@ -818,7 +834,7 @@ export default function App() {
     setGeneratingAiDaily(true);
     setAiDailyError('');
     try {
-      const res = await fetch('/api/ai/daily-riddle', {
+      const res = await fetch(apiUrl('/api/ai/daily-riddle'), {
         method: 'POST',
         headers: authHeaders(true),
         body: JSON.stringify({ playerId, difficulty: 'Advanced' }),
@@ -843,7 +859,7 @@ export default function App() {
     passkey: string,
   ): Promise<{ syncToken?: string; error?: string }> => {
     try {
-      const res = await fetch('/api/auth/set-passkey', {
+      const res = await fetch(apiUrl('/api/auth/set-passkey'), {
         method: 'POST',
         headers: authHeaders(true),
         body: JSON.stringify({ playerId, handle, passkey }),
@@ -864,7 +880,7 @@ export default function App() {
 
   const handleSignIn = async (handle: string, passkey: string): Promise<{ error?: string }> => {
     try {
-      const res = await fetch('/api/auth/signin', {
+      const res = await fetch(apiUrl('/api/auth/signin'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ handle, passkey }),
@@ -894,7 +910,7 @@ export default function App() {
     isRanked = false,
   ): Promise<string | null> => {
     try {
-      const res = await fetch('/api/live-duels', {
+      const res = await fetch(apiUrl('/api/live-duels'), {
         method: 'POST',
         headers: authHeaders(true),
         body: JSON.stringify({ playerId, packId: pack.id, packTitle: pack.title, mode, isRanked }),
@@ -921,7 +937,7 @@ export default function App() {
 
   const handleJoinLiveRoom = async (roomCode: string, spectate = false): Promise<string | null> => {
     try {
-      const res = await fetch(`/api/live-duels/${encodeURIComponent(roomCode)}`);
+      const res = await fetch(apiUrl(`/api/live-duels/${encodeURIComponent(roomCode)}`));
       const data = await res.json();
       if (!res.ok) return data.error || 'Live duel room not found.';
       const room = data.room as LiveDuelRoom;
@@ -936,7 +952,7 @@ export default function App() {
   };
 
   const handleLookupDuelCode = async (code: string): Promise<FriendDuel | null> => {
-    const res = await fetch(`/api/challenges/${encodeURIComponent(code)}`);
+    const res = await fetch(apiUrl(`/api/challenges/${encodeURIComponent(code)}`));
     if (!res.ok) return null;
     const data = (await res.json()) as { duel: FriendDuel };
     return data.duel;
@@ -948,7 +964,7 @@ export default function App() {
     discipline: Discipline;
   }): Promise<string | null> => {
     try {
-      const res = await fetch('/api/squads', {
+      const res = await fetch(apiUrl('/api/squads'), {
         method: 'POST',
         headers: authHeaders(true),
         body: JSON.stringify({ playerId, ...input }),
@@ -966,7 +982,7 @@ export default function App() {
 
   const handleJoinSquad = async (code: string): Promise<string | null> => {
     try {
-      const res = await fetch('/api/squads/join', {
+      const res = await fetch(apiUrl('/api/squads/join'), {
         method: 'POST',
         headers: authHeaders(true),
         body: JSON.stringify({ playerId, code }),
@@ -984,7 +1000,7 @@ export default function App() {
 
   const handleLeaveSquad = async () => {
     try {
-      const res = await fetch('/api/squads/leave', {
+      const res = await fetch(apiUrl('/api/squads/leave'), {
         method: 'POST',
         headers: authHeaders(true),
         body: JSON.stringify({ playerId }),
@@ -1001,7 +1017,7 @@ export default function App() {
 
   const handlePostSquadMessage = async (squadId: string, text: string): Promise<string | null> => {
     try {
-      const res = await fetch(`/api/squads/${encodeURIComponent(squadId)}/messages`, {
+      const res = await fetch(apiUrl(`/api/squads/${encodeURIComponent(squadId)}/messages`), {
         method: 'POST',
         headers: authHeaders(true),
         body: JSON.stringify({ playerId, text }),
@@ -1020,7 +1036,7 @@ export default function App() {
     pack: ChallengePack,
   ): Promise<string | null> => {
     try {
-      const res = await fetch('/api/squad-wars', {
+      const res = await fetch(apiUrl('/api/squad-wars'), {
         method: 'POST',
         headers: authHeaders(true),
         body: JSON.stringify({
@@ -1046,7 +1062,7 @@ export default function App() {
   ): Promise<string | null> => {
     try {
       const res = await fetch(
-        `/api/squads/${encodeURIComponent(squadId)}/messages/${encodeURIComponent(msgId)}/pin`,
+        apiUrl(`/api/squads/${encodeURIComponent(squadId)}/messages/${encodeURIComponent(msgId)}/pin`),
         {
           method: 'POST',
           headers: authHeaders(true),
@@ -1064,7 +1080,7 @@ export default function App() {
 
   const handleResolveSquadWar = async (warId: string): Promise<string | null> => {
     try {
-      const res = await fetch(`/api/squad-wars/${encodeURIComponent(warId)}/resolve`, {
+      const res = await fetch(apiUrl(`/api/squad-wars/${encodeURIComponent(warId)}/resolve`), {
         method: 'POST',
         headers: authHeaders(true),
         body: JSON.stringify({ playerId }),
@@ -1198,6 +1214,7 @@ export default function App() {
     return (
       <div className="min-h-screen flex items-center justify-center bg-[#F8F9FA]">
         <div className="text-center">
+          <WitCraftLogo size={48} className="mx-auto mb-3" />
           <p className="font-display text-2xl font-bold text-slate-900 mb-2">WitCraft</p>
           <p className="text-sm text-slate-500">Loading daily challenges...</p>
         </div>
@@ -1255,9 +1272,15 @@ export default function App() {
               clearActiveModes();
               setActiveTab('daily');
             }}
-            className="font-display text-2xl font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 text-left"
+            className="inline-flex items-center gap-2.5 group whitespace-nowrap shrink-0 text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-[#2563EB] focus-visible:ring-offset-2 rounded-lg"
           >
-            WitCraft
+            <WitCraftLogo
+              size={34}
+              className="transition-transform duration-150 group-hover:scale-[1.03]"
+            />
+            <span className="font-display text-xl sm:text-2xl font-bold tracking-tight text-slate-900">
+              WitCraft
+            </span>
           </button>
 
           <nav className="hidden md:flex items-center gap-7 text-sm font-medium">

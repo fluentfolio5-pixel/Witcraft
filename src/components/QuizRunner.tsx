@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { ChallengePack, FriendDuel, PlayerProfile, SubmittedAnswerRecord } from '../types.ts';
+import { apiUrl } from '../utils/api.ts';
 import { buildShareEmojiGrid, ShareCardPayload } from '../utils/shareCard.ts';
 import { soundEngine } from '../utils/sound.ts';
 import { AvatarBadge } from './AvatarBadge.tsx';
@@ -113,7 +114,7 @@ export function QuizRunner({
     try {
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       if (sessionToken) headers.Authorization = `Bearer ${sessionToken}`;
-      const res = await fetch('/api/ai/explain', {
+      const res = await fetch(apiUrl('/api/ai/explain'), {
         method: 'POST',
         headers,
         body: JSON.stringify({ prompt, chosenAnswer, correctAnswer }),

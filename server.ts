@@ -1636,9 +1636,83 @@ function sanitizeDeductionGrid(raw: unknown): DeductionGridData | undefined {
   return { rows, cols, clues, solution };
 }
 
+function buildAllowedOriginSet(): Set<string> {
+  const allowed = new Set<string>();
+  const rawList = [process.env.ALLOWED_ORIGINS, process.env.CORS_ORIGIN, process.env.APP_URL]
+    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    .join(',');
+  for (const entry of rawList.split(',')) {
+    const trimmed = entry.trim();
+    if (!trimmed || trimmed === 'MY_APP_URL') continue;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        allowed.add(parsed.origin);
+      }
+    } catch {
+      // ignore invalid origin entries
+    }
+  }
+  return allowed;
+}
+
+const ALLOWED_ORIGINS = buildAllowedOriginSet();
+
+function isOriginAllowed(
+  originHeader: string | undefined,
+  hostHeader: string | undefined,
+  forwardedHostHeader: string | string[] | undefined,
+): boolean {
+  if (!originHeader) return true;
+  let parsed: URL;
+  try {
+    parsed = new URL(originHeader);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+  if (ALLOWED_ORIGINS.has(parsed.origin)) return true;
+
+  const forwardedHost = Array.isArray(forwardedHostHeader)
+    ? forwardedHostHeader[0]
+    : forwardedHostHeader;
+  const candidateHost = (forwardedHost || hostHeader || '').split(',')[0]?.trim().toLowerCase();
+  if (candidateHost && parsed.host.toLowerCase() === candidateHost) {
+    return true;
+  }
+  if (
+    process.env.NODE_ENV !== 'production' &&
+    ALLOWED_ORIGINS.size === 0 &&
+    (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')
+  ) {
+    return true;
+  }
+  return false;
+}
+
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '1mb' }));
+
+  app.use('/api', (req, res, next) => {
+    const origin = req.headers.origin;
+    if (origin) {
+      if (!isOriginAllowed(origin, req.headers.host, req.headers['x-forwarded-host'])) {
+        res.status(403).json({ error: 'Origin not allowed.' });
+        return;
+      }
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    }
+    if (req.method === 'OPTIONS') {
+      res.sendStatus(204);
+      return;
+    }
+    next();
+  });
 
   const store = loadStore();
 
@@ -1689,18 +1763,26 @@ async function startServer() {
     }
   };
 
-  const getPackQuestionPoints = (packId: string): number[] => {
+  const getPackQuestions = (packId: string): QuizQuestion[] => {
     const builtIn = BUILT_IN_PACKS.find((p) => p.id === packId);
     if (builtIn && builtIn.questions.length > 0) {
-      return builtIn.questions.map((q) => q.points || 150);
+      return builtIn.questions as QuizQuestion[];
     }
     const custom = store.customPacks.find((p) => p.id === packId);
     if (custom && custom.questions.length > 0) {
-      return custom.questions.map((q) => q.points || 150);
+      return custom.questions;
     }
     const daily = [...store.aiDailyEditions, ...DAILY_EDITIONS].find((d) => d.packId === packId);
     if (daily) {
-      return [daily.question.points || 150];
+      return [daily.question as QuizQuestion];
+    }
+    return [];
+  };
+
+  const getPackQuestionPoints = (packId: string): number[] => {
+    const qs = getPackQuestions(packId);
+    if (qs.length > 0) {
+      return qs.map((q) => q.points || 150);
     }
     return [150, 150, 150, 150, 150];
   };
@@ -1842,6 +1924,10 @@ async function startServer() {
   };
 
   // --- REST API ---
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, mode: 'witcraft-api' });
+  });
+
   app.get('/api/bootstrap', (req, res) => {
     const rawId = typeof req.query.playerId === 'string' ? req.query.playerId.trim() : '';
     const bearerId = verifySessionToken(extractBearerToken(req.headers.authorization));
@@ -3583,14 +3669,27 @@ async function startServer() {
   server.on('upgrade', (request, socket, head) => {
     const reqUrl = new URL(request.url ?? '/', `http://${request.headers.host || 'localhost'}`);
     const wsProtocol = String(request.headers['sec-websocket-protocol'] || '');
-    if (reqUrl.pathname === '/ws/duels') {
-      wss.handleUpgrade(request, socket, head, (ws) => {
-        wss.emit('connection', ws, request);
-      });
-    } else if (reqUrl.pathname === '/ws/matchmaking') {
-      wssMatchmaking.handleUpgrade(request, socket, head, (ws) => {
-        wssMatchmaking.emit('connection', ws, request);
-      });
+    if (reqUrl.pathname === '/ws/duels' || reqUrl.pathname === '/ws/matchmaking') {
+      if (
+        !isOriginAllowed(
+          request.headers.origin,
+          request.headers.host,
+          request.headers['x-forwarded-host'],
+        )
+      ) {
+        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      if (reqUrl.pathname === '/ws/duels') {
+        wss.handleUpgrade(request, socket, head, (ws) => {
+          wss.emit('connection', ws, request);
+        });
+      } else {
+        wssMatchmaking.handleUpgrade(request, socket, head, (ws) => {
+          wssMatchmaking.emit('connection', ws, request);
+        });
+      }
     } else if (
       reqUrl.pathname === '/__vite_hmr' ||
       wsProtocol === 'vite-hmr' ||
@@ -3840,6 +3939,7 @@ async function startServer() {
           correctCount?: number;
           finished?: boolean;
           resultsGrid?: boolean[];
+          answer?: SubmittedAnswerInput;
           reaction?: string;
           questionTimerSeconds?: number;
           roomLocked?: boolean;
@@ -4062,18 +4162,58 @@ async function startServer() {
           }
           broadcastRoomState(roomCode);
         } else if (msg.type === 'room:progress' && currentRoom.status === 'active') {
+          if (p.finished) return;
+          const packQuestions = getPackQuestions(currentRoom.packId);
           const qPoints = getPackQuestionPoints(currentRoom.packId);
-          const maxTotalScore = qPoints.reduce((acc, pts) => acc + pts, 0);
           const maxQCount = Math.max(1, qPoints.length);
-          p.currentIndex = Math.max(0, Math.min(maxQCount, Math.floor(Number(msg.currentIndex) || 0)));
-          p.score = Math.max(0, Math.min(maxTotalScore, Math.floor(Number(msg.score) || 0)));
-          p.correctCount = Math.max(0, Math.min(maxQCount, Math.floor(Number(msg.correctCount) || 0)));
-          if (Array.isArray(msg.resultsGrid)) {
-            p.resultsGrid = msg.resultsGrid.map(Boolean).slice(0, maxQCount);
-          }
-          if (msg.finished && !p.finished) {
-            p.finished = true;
-            p.finishTimeMs = currentRoom.startedAt ? Date.now() - currentRoom.startedAt : 1000;
+
+          if (msg.answer && typeof msg.answer.questionId === 'string') {
+            const expectedQuestion = packQuestions[p.currentIndex];
+            const candidateQ =
+              expectedQuestion && expectedQuestion.id === msg.answer.questionId
+                ? expectedQuestion
+                : packQuestions.length === 0
+                  ? findQuestionInStore(store, msg.answer.questionId)
+                  : null;
+            if (!candidateQ) return;
+
+            const isCorrect = gradeSubmittedQuestion(candidateQ, msg.answer);
+            const pts = candidateQ.points || qPoints[p.currentIndex] || 150;
+            p.currentIndex = Math.min(maxQCount, p.currentIndex + 1);
+            p.resultsGrid = [...p.resultsGrid, isCorrect].slice(0, maxQCount);
+            if (isCorrect) {
+              p.correctCount = Math.min(maxQCount, p.correctCount + 1);
+              p.score += pts;
+            }
+            if (msg.finished || p.currentIndex >= maxQCount) {
+              p.finished = true;
+              p.currentIndex = maxQCount;
+              p.finishTimeMs = currentRoom.startedAt ? Date.now() - currentRoom.startedAt : 1000;
+            }
+          } else if (packQuestions.length === 0) {
+            const safeCorrect = Math.max(0, Math.min(maxQCount, Math.floor(Number(msg.correctCount) || 0)));
+            const topKMax = [...qPoints]
+              .sort((a, b) => b - a)
+              .slice(0, safeCorrect)
+              .reduce((acc, pts) => acc + pts, 0);
+            p.currentIndex = Math.max(
+              p.currentIndex,
+              Math.min(maxQCount, Math.floor(Number(msg.currentIndex) || 0)),
+            );
+            p.correctCount = safeCorrect;
+            p.score =
+              safeCorrect === 0
+                ? 0
+                : Math.max(0, Math.min(topKMax, Math.floor(Number(msg.score) || 0)));
+            if (Array.isArray(msg.resultsGrid)) {
+              p.resultsGrid = msg.resultsGrid.map(Boolean).slice(0, maxQCount);
+            }
+            if (msg.finished && !p.finished) {
+              p.finished = true;
+              p.finishTimeMs = currentRoom.startedAt ? Date.now() - currentRoom.startedAt : 1000;
+            }
+          } else {
+            return;
           }
 
           finalizeRoomIfAllFinished(roomCode);
@@ -4123,11 +4263,15 @@ async function startServer() {
     });
   });
 
-  const isProd = process.env.NODE_ENV === 'production' && fs.existsSync(path.join(__dirname, 'dist'));
-  if (isProd) {
+  const hasDist = fs.existsSync(path.join(__dirname, 'dist'));
+  if (process.env.NODE_ENV === 'production' && hasDist) {
     app.use(express.static(path.join(__dirname, 'dist')));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(__dirname, 'dist', 'index.html'));
+    });
+  } else if (process.env.NODE_ENV === 'production') {
+    app.get('*', (_req, res) => {
+      res.status(404).json({ error: 'Not found' });
     });
   } else {
     const vite = await createViteServer({

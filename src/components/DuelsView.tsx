@@ -2,6 +2,7 @@ import { Award, Check, Copy, Eye, Play, Plus, Radio, Swords, X } from 'lucide-re
 import { useEffect, useRef, useState } from 'react';
 import { getDivisionForElo } from '../data/challenges.ts';
 import { ChallengePack, Discipline, FriendDuel, LiveDuelRoom, PlayerProfile } from '../types.ts';
+import { apiUrl, wsUrl } from '../utils/api.ts';
 import { AvatarBadge } from './AvatarBadge.tsx';
 
 interface DuelsViewProps {
@@ -51,14 +52,14 @@ export function DuelsView({
   const queueWsRef = useRef<WebSocket | null>(null);
 
   useEffect(() => {
-    fetch('/api/live-duels')
+    fetch(apiUrl('/api/live-duels'))
       .then((r) => (r.ok ? r.json() : { rooms: [] }))
       .then((data: { rooms?: LiveDuelRoom[] }) => {
         setLiveRooms(data.rooms ?? []);
       })
       .catch(() => {});
 
-    fetch('/api/ranked/queue')
+    fetch(apiUrl('/api/ranked/queue'))
       .then((r) => (r.ok ? r.json() : { waitingCount: 0 }))
       .then((data: { waitingCount?: number }) => {
         setQueueCount(data.waitingCount ?? 0);
@@ -121,10 +122,11 @@ export function DuelsView({
       return;
     }
 
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const tokenParam = sessionToken ? `&token=${encodeURIComponent(sessionToken)}` : '';
-    const wsUrl = `${protocol}//${window.location.host}/ws/matchmaking?playerId=${encodeURIComponent(currentPlayer.id)}&discipline=${encodeURIComponent(queueDiscipline)}${tokenParam}`;
-    const ws = new WebSocket(wsUrl);
+    const socketUrl = wsUrl(
+      `/ws/matchmaking?playerId=${encodeURIComponent(currentPlayer.id)}&discipline=${encodeURIComponent(queueDiscipline)}${tokenParam}`,
+    );
+    const ws = new WebSocket(socketUrl);
     queueWsRef.current = ws;
     setIsQueuing(true);
 
